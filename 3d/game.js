@@ -9,7 +9,15 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import "../js/content.js"; // definisce window.CONTENT (fonte unica dei testi CV)
-import { preloadModels, buildDistrict, buildTree, buildPlaza, buildRoad, buildForest } from "./buildings.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { preloadModels, buildDistrict, buildTree, buildPlaza, buildForest } from "./buildings.js";
+import { buildGround, buildPaving, buildVegetation, shared } from "./nature.js";
+import { createEffects } from "./effects.js";
+import { Kit, nightMats } from "./kit.js";
 
 const CONTENT = window.CONTENT;
 let LANG = localStorage.getItem("lang") || "it";
@@ -114,6 +122,10 @@ const Sound = {
       src.start();
     } catch { /* audio non disponibile */ }
   },
+  /* urti: tonfo sordo (muri, legno), rintocco (lampioni), fruscio (alberi) */
+  thud(k = 1) { this.blip(95, 0.16, "triangle", 0.16 * k); this.blip(58, 0.2, "sine", 0.18 * k); },
+  clang()  { this.thud(0.5); for (const [f, g] of [[1180, 0.035], [1790, 0.022], [2630, 0.012]]) this.blip(f, 0.7, "sine", g); },
+  rustle() { this.thud(0.5); for (let i = 0; i < 4; i++) setTimeout(() => this.step(true), i * 70); },
   toggle() { this.on = !this.on; localStorage.setItem("sound", this.on ? "on" : "off"); return this.on; }
 };
 
@@ -136,40 +148,88 @@ function updateFrustum() {
 }
 updateFrustum();
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+/* dispositivi touch: meno vegetazione e niente post-elaborazione */
+const LITE = matchMedia("(pointer: coarse)").matches;
+const CALM = matchMedia("(prefers-reduced-motion: reduce)").matches; // niente scossoni di camera
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.setSize(innerWidth, innerHeight);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 app.appendChild(renderer.domElement);
 
-const hemi = new THREE.HemisphereLight("#ffffff", "#6f8f4a", 1.7); // più luce: i materiali GLB ne vogliono di più dei greybox
+const hemi = new THREE.HemisphereLight("#dcecff", "#8a8f55", 1.7);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight("#fff4d6", 2.1);
-sun.position.set(30, 50, 20);
+const sun = new THREE.DirectionalLight("#ffe9c2", 3);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-const sc = sun.shadow.camera;
-sc.left = -70; sc.right = 70; sc.top = 70; sc.bottom = -70; sc.near = 1; sc.far = 160;
-scene.add(sun);
+sun.shadow.mapSize.setScalar(LITE ? 2048 : 4096);
+sun.shadow.normalBias = 0.09; // senza, ogni superficie si copre di righe (auto-ombreggiatura)
+sun.shadow.bias = -0.0004;
+sun.shadow.radius = 2.2;
+scene.add(sun, sun.target);
 
-/* terreno + piazza centrale */
-const ground = new THREE.Mesh(
-  new THREE.PlaneGeometry(500, 500), // ben oltre la nebbia: il bordo del mondo non si vede mai
-  new THREE.MeshStandardMaterial({ color: "#6fae54" })
-);
-ground.rotation.x = -Math.PI / 2;
-ground.receiveShadow = true;
-scene.add(ground);
+/* le ombre inquadrano solo la zona visibile e seguono il giocatore: molto più
+   nitide. Il passo è agganciato ai texel, così i bordi non tremano */
+const SUN_DIR = new THREE.Vector3(30, 46, 14).normalize();
+let shadowExt = 0;
+const sunRight = new THREE.Vector3(), sunUp = new THREE.Vector3();
+sunRight.crossVectors(new THREE.Vector3(0, 1, 0), SUN_DIR).normalize();
+sunUp.crossVectors(SUN_DIR, sunRight);
+function updateSun(p) {
+  const ext = Math.ceil((VIEW_HALF * Math.max(innerWidth / innerHeight, 1.75) + 12) / 6) * 6;
+  if (ext !== shadowExt) {
+    shadowExt = ext;
+    const c = sun.shadow.camera;
+    c.left = c.bottom = -ext; c.right = c.top = ext; c.near = 1; c.far = 260;
+    c.updateProjectionMatrix();
+  }
+  const texel = 2 * ext / sun.shadow.mapSize.x;
+  const u = p.dot(sunRight), v = p.dot(sunUp);
+  sun.target.position.copy(p)
+    .addScaledVector(sunRight, Math.round(u / texel) * texel - u)
+    .addScaledVector(sunUp, Math.round(v / texel) * texel - v);
+  sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 120);
+}
 
-const plaza = new THREE.Mesh(
-  new THREE.CircleGeometry(16, 40),
-  new THREE.MeshStandardMaterial({ color: "#c9b072" })
-);
-plaza.rotation.x = -Math.PI / 2;
-plaza.position.y = 0.02;
-plaza.receiveShadow = true;
-scene.add(plaza);
+/* post-elaborazione (solo desktop): occlusione ambientale per dare peso ai
+   volumi e bagliore notturno. Se la scheda grafica non regge, si spegne da sola */
+let composer = null, bloom = null;
+if (!LITE && !/[?&]q=low/.test(location.search)) {
+  const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+  composer = new EffectComposer(renderer, rt);
+  composer.addPass(new RenderPass(scene, camera));
+  const ao = new GTAOPass(scene, camera, innerWidth, innerHeight);
+  // three r160 scrive questo define con un refuso: senza, l'AO assume la prospettiva
+  ao.gtaoMaterial.defines.PERSPECTIVE_CAMERA = 0;
+  // e calcola la direzione di vista come se la camera fosse un punto: con
+  // l'ortografica è costante, altrimenti i bordi dello schermo si anneriscono
+  ao.gtaoMaterial.fragmentShader = ao.gtaoMaterial.fragmentShader
+    .replace("normalize(-viewPos.xyz)", "vec3(0.0, 0.0, 1.0)");
+  ao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.4, thickness: 2, scale: 1.25, samples: 12 });
+  ao.updatePdMaterial({ radius: 6, samples: 12 });
+  composer.addPass(ao);
+  bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.6, 0.85);
+  composer.addPass(bloom);
+  composer.addPass(new OutputPass());
+  composer.setPixelRatio(renderer.getPixelRatio());
+  composer.setSize(innerWidth, innerHeight);
+}
+const fx = createEffects(scene);
+
+/* fotogrammi troppo lenti per un paio di secondi → si scala la qualità */
+let slowT = 0, lastFrame = 0, warmup = 3;
+function watchPerformance(now) {
+  const dt = (now - lastFrame) / 1000; lastFrame = now;
+  if (dt > 0.25 || document.hidden || /[?&]q=high/.test(location.search)) return; // scheda in secondo piano o pausa
+  if (warmup > 0) { warmup -= dt; return; }
+  slowT = Math.max(0, slowT + (dt > 1 / 38 ? dt : -dt * 2));
+  if (slowT < 2) return;
+  slowT = 0; warmup = 2;
+  if (composer) { composer.dispose(); composer = null; }
+  else if (renderer.getPixelRatio() > 1) renderer.setPixelRatio(1);
+}
 
 /* =========================================================================
    2) CITTÀ  —  i 7 quartieri del CV
@@ -219,25 +279,41 @@ function updateVisitHud() {
   el.title = L(CONTENT.ui.visited);
 }
 
+/* punti animati della città, in coordinate mondo */
+const smokers = [], fires = [], forges = [], shakers = [];
+let fountain = false;
+
 /* costruisce la città con i modelli Kenney (chiamata dopo il preload dei GLB) */
 function buildCity() {
+  const paths = [], solids = [];
   DISTRICTS.forEach(b => {
-    const { group, w, d, h } = buildDistrict(b.id);
+    const { group, w, d, h, doorX, solids: props, smoke, fire, forge } = buildDistrict(b.id);
     group.position.set(b.pos[0], 0, b.pos[1]);
     // ruota la facciata (locale +z) verso la piazza (origine)
-    const toCenter = new THREE.Vector3(-b.pos[0], 0, -b.pos[1]).normalize();
-    const rot = Math.atan2(toCenter.x, toCenter.z);
+    const rot = Math.atan2(-b.pos[0], -b.pos[1]);
     group.rotation.y = rot;
     scene.add(group);
+    const cos = Math.cos(rot), sin = Math.sin(rot);
+    const world = (x, y, z) => new THREE.Vector3(b.pos[0] + x * cos + z * sin, y, b.pos[1] - x * sin + z * cos);
 
     // collisione OBB: rettangolo esatto dell'edificio, orientato come lui
-    colliders.push({ x: b.pos[0], z: b.pos[1], hw: w / 2 + 0.35, hd: d / 2 + 0.35, rot });
+    colliders.push({ x: b.pos[0], z: b.pos[1], hw: w / 2 + 0.4, hd: d / 2 + 0.4, rot, kind: "wall" });
+    // arredi davanti e attorno all'edificio: cerchi (+0.3 = ingombro del cavaliere)
+    props.forEach(([x, z, r]) => {
+      const p = world(x, 0, z);
+      colliders.push({ x: p.x, z: p.z, r: r + 0.3, kind: "prop" });
+      solids.push([p.x, p.z, r]);
+    });
+    smoke.forEach(p => smokers.push(world(...p)));
+    fire.forEach(p => fires.push(world(...p)));
+    forge.forEach(p => forges.push(world(...p)));
 
     // posizione mondo della porta (davanti alla facciata)
-    const doorWorld = new THREE.Vector3(b.pos[0], 1, b.pos[1]).add(toCenter.clone().multiplyScalar(d / 2 + 1.6));
+    const doorWorld = world(doorX, 1, d / 2 + 1.6);
 
-    // strada dalla piazza alla porta
-    scene.add(buildRoad(b.pos, d / 2 + 1));
+    // sentiero dalla piazza alla porta
+    const end = world(doorX, 0, d / 2 + 0.5), k = 15.6 / Math.hypot(end.x, end.z);
+    paths.push({ ax: end.x * k, az: end.z * k, bx: end.x, bz: end.z });
 
     // etichetta fluttuante
     const lab = document.createElement("div");
@@ -256,29 +332,197 @@ function buildCity() {
     const t = buildTree(i);
     t.position.set(p[0], 0, p[1]);
     scene.add(t);
-    colliders.push({ x: p[0], z: p[1], r: 1.1 });
+    colliders.push({ x: p[0], z: p[1], r: 1.1, kind: "tree", obj: t });
+    solids.push([p[0], p[1], 0.7]);
   });
 
   // foresta fitta attorno al villaggio (chiude l'orizzonte); collider solo
   // sulle prime 2 file: oltre non ci si arriva (confine mondo r=54)
   const forest = buildForest();
   scene.add(forest.group);
-  forest.inner.forEach(([x, z]) => colliders.push({ x, z, r: 1.1 }));
+  forest.inner.forEach(([x, z]) => colliders.push({ x, z, r: 1.1, kind: "tree" }));
+
+  // terreno, selciato, erba, fiori, cespugli e sassi
+  scene.add(buildGround(paths), buildPaving(paths));
+  const onPath = (x, z, m) => paths.some(p => {
+    const bx = p.bx - p.ax, bz = p.bz - p.az, t = Math.max(0, Math.min(1, ((x - p.ax) * bx + (z - p.az) * bz) / (bx * bx + bz * bz)));
+    return Math.hypot(x - p.ax - bx * t, z - p.az - bz * t) < 1.5 + m;
+  });
+  const isFree = (x, z, m) => Math.hypot(x, z) > 16.4 + m && !onPath(x, z, m) &&
+    !solids.some(([sx, sz, r]) => Math.hypot(x - sx, z - sz) < r + m * 0.6) &&
+    !colliders.some(c => c.hw && Math.abs((x - c.x) * Math.cos(c.rot) - (z - c.z) * Math.sin(c.rot)) < c.hw + m &&
+                                 Math.abs((x - c.x) * Math.sin(c.rot) + (z - c.z) * Math.cos(c.rot)) < c.hd + m);
+  scene.add(buildVegetation(isFree, LITE));
+  surfaceAt = (x, z) => Math.hypot(x, z) < 16 ? "stone" : onPath(x, z, 0) ? "stone" : "grass";
+  buildToys();
 
   // fontana + lampioni + panchine in piazza
   const plazaProps = buildPlaza();
   scene.add(plazaProps.group);
-  colliders.push({ x: 0, z: 0, r: 4.2, fountain: true }); // bordo fontana (scavalcabile col salto!)
-  colliders.push({ x: 0, z: 0, r: 1.1 });                 // zampillo centrale: solido anche dentro l'acqua
-  plazaProps.benches.forEach(([x, z]) => colliders.push({ x, z, r: 0.8 }));
+  colliders.push({ x: 0, z: 0, r: 4.2, fountain: true, kind: "wall" }); // bordo fontana (scavalcabile col salto!)
+  fountain = true;
+  colliders.push({ x: 0, z: 0, r: 1.1, kind: "wall" });                 // zampillo centrale: solido anche dentro l'acqua
+  plazaProps.benches.forEach(([x, z]) => colliders.push({ x, z, r: 0.8, kind: "prop" }));
   plazaProps.lanterns.forEach(([x, z]) => {
-    colliders.push({ x, z, r: 0.6 });
+    // le mesh dei lampioni sono figlie del gruppo piazza: si cerca la più vicina
+    const obj = plazaProps.group.children.find(o => Math.hypot(o.position.x * plazaProps.group.scale.x - x, o.position.z * plazaProps.group.scale.x - z) < 0.1);
+    const col = { x, z, r: 0.6, kind: "lamp", obj };
+    colliders.push(col);
     // luce calda del lampione (spenta di giorno, accesa in notturna)
     const lamp = new THREE.PointLight("#ffb45e", 0, 22, 1.6);
     lamp.position.set(x, 4.6, z);
     scene.add(lamp);
     lampLights.push(lamp);
+    col.light = lamp;
   });
+}
+
+/* =========================================================================
+   2a) IMPATTI  —  urti, oggetti che rotolano, effetti d'ambiente
+   ========================================================================= */
+let surfaceAt = () => "grass";
+const DUST = { stone: "#fff4dc", grass: "#dfe8b4" };
+
+/* zucche e palla da calciare: cerchi con velocità, attrito e rimbalzo */
+const toys = [];
+function buildToys() {
+  const pumpkin = () => {
+    const k = new Kit();
+    for (let i = 0; i < 6; i++) k.ball(0.3, Math.cos(i * 1.047) * 0.2, 0, Math.sin(i * 1.047) * 0.2, i % 2 ? "#f08a2c" : "#e2761f");
+    return k.cyl(0.04, 0.07, 0.24, 5, 0, 0.36, 0, "#5f7d33", [0.2, 0, 0.15]).build();
+  };
+  const ball = () => {
+    const k = new Kit().ball(0.42, 0, 0, 0, "#f4ead6");
+    for (const [x, y, z] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) k.ball(0.17, x * 0.29, y * 0.29, z * 0.29, "#c8372d");
+    return k.build();
+  };
+  [[9.6, 3], [-9, 6.5], [3.5, -10.5], [-12, -3], [11, -8], [-4, 12]].forEach(([x, z], i) => {
+    const m = i ? pumpkin() : ball(), r = i ? 0.44 : 0.42;
+    m.position.set(x, r, z);
+    scene.add(m);
+    toys.push({ m, r, vx: 0, vz: 0, y: 0, vy: 0, home: [x, z] });
+  });
+}
+const rollAxis = new THREE.Vector3(), rollQ = new THREE.Quaternion();
+function updateToys(dt) {
+  for (const t of toys) {
+    const p = t.m.position;
+    // calcio del cavaliere
+    const dx = p.x - player.position.x, dz = p.z - player.position.z, dist = Math.hypot(dx, dz) || 0.01, min = t.r + 0.5;
+    if (dist < min && player.position.y < 0.9) {
+      const nx = dx / dist, nz = dz / dist;
+      p.x = player.position.x + nx * min; p.z = player.position.z + nz * min;
+      const push = Math.max(0, (vel.x - t.vx) * nx + (vel.z - t.vz) * nz);
+      if (push > 1) {
+        t.vx += nx * push * 1.45; t.vz += nz * push * 1.45; t.vy = Math.min(4.5, push * 0.42);
+        fx.dust(p.x, 0, p.z, 0.4, DUST[surfaceAt(p.x, p.z)]); Sound.thud(0.5);
+      }
+    }
+    for (const o of toys) if (o !== t) { // urti fra di loro
+      const ox = o.m.position.x - p.x, oz = o.m.position.z - p.z, d = Math.hypot(ox, oz) || 0.01;
+      if (d < t.r + o.r) {
+        const nx = ox / d, nz = oz / d, rel = (t.vx - o.vx) * nx + (t.vz - o.vz) * nz;
+        p.x -= nx * (t.r + o.r - d); p.z -= nz * (t.r + o.r - d);
+        if (rel > 0) { t.vx -= nx * rel; t.vz -= nz * rel; o.vx += nx * rel; o.vz += nz * rel; }
+      }
+    }
+    const px = p.x, pz = p.z;
+    p.x += t.vx * dt; p.z += t.vz * dt;
+    const wx = p.x, wz = p.z;
+    const hit = resolveCollision(p);
+    if (hit) { // rimbalzo lungo la normale
+      const nx = p.x - wx, nz = p.z - wz, n = Math.hypot(nx, nz) || 1, into = (t.vx * nx + t.vz * nz) / n;
+      if (into < 0) {
+        t.vx -= 1.6 * into * nx / n; t.vz -= 1.6 * into * nz / n;
+        if (into < -2.5) { shakeObject(hit, -nx / n, -nz / n, 0.5); fx.dust(p.x, 0.3, p.z, 0.3); Sound.thud(0.4); }
+      }
+    }
+    t.vy -= 18 * dt; t.y += t.vy * dt;
+    if (t.y < 0) { t.y = 0; t.vy = t.vy < -1.5 ? -t.vy * 0.45 : 0; }
+    p.y = t.r + t.y;
+    const f = Math.exp(-dt * (t.y > 0 ? 0.2 : 1.1));
+    t.vx *= f; t.vz *= f;
+    const mx = p.x - px, mz = p.z - pz, len = Math.hypot(mx, mz);
+    if (len > 1e-4) t.m.quaternion.premultiply(rollQ.setFromAxisAngle(rollAxis.set(mz / len, 0, -mx / len), len / t.r));
+  }
+}
+
+/* alberi e lampioni colpiti oscillano e si smorzano come molle */
+function shakeObject(c, dx, dz, k) {
+  if (c.light) c.flicker = 0.7;
+  if (!c.obj) return;
+  let s = shakers.find(q => q.c === c);
+  if (!s) shakers.push(s = { c, ry: c.obj.rotation.y });
+  Object.assign(s, { t: 0, dx, dz, k: k * (c.kind === "tree" ? 0.13 : 0.09) });
+}
+const leanAxis = new THREE.Vector3(), leanQ = new THREE.Quaternion(), UP = new THREE.Vector3(0, 1, 0);
+function updateShakers(dt) {
+  for (let i = shakers.length - 1; i >= 0; i--) {
+    const s = shakers[i]; s.t += dt;
+    const a = s.t > 1.8 ? 0 : s.k * Math.exp(-s.t * 2.8) * Math.sin(s.t * 15);
+    s.c.obj.quaternion.setFromAxisAngle(leanAxis.set(s.dz, 0, -s.dx), a).multiply(leanQ.setFromAxisAngle(UP, s.ry));
+    if (s.t > 1.8) shakers.splice(i, 1);
+  }
+}
+
+let trauma = 0, squash = 0, squashV = 0, bumpCool = 0, lastHit = null, hitGap = 0, hitArmed = false;
+const recoil = new THREE.Vector2();
+/* il cavaliere sbatte di corsa contro qualcosa: dx,dz = direzione della corsa */
+function bump(c, dx, dz) {
+  const x = player.position.x + dx * 0.6, z = player.position.z + dz * 0.6;
+  bumpCool = 0.5;
+  recoil.set(-dx, -dz).multiplyScalar(4.5);
+  squashV -= 2.6;
+  trauma = Math.max(trauma, 0.32);
+  shakeObject(c, dx, dz, 1);
+  if (c.kind === "tree") { fx.leaves(c.x, 5, c.z, 20); Sound.rustle(); }
+  else if (c.kind === "lamp") { fx.sparks(c.x, 4.6, c.z, 12); Sound.clang(); }
+  else { fx.dust(x, 0.9, z, 0.5); fx.sparks(x, 1.1, z, c.kind === "wall" ? 5 : 0, "#ffe7b0"); Sound.thud(); }
+}
+
+/* emissioni continue: camini, bracieri, fucina, zampilli, lucciole */
+let emitT = 0, tick = 0;
+function updateAmbient(dt) {
+  emitT += dt;
+  while (emitT > 0.05) {
+    emitT -= 0.05; tick++;
+    if (tick % 5 === 0) for (const p of smokers) fx.smoke(p.x, p.y, p.z);
+    for (const p of fires) fx.flame(p.x, p.y, p.z);
+    if (tick % 34 < 2) for (const p of forges) fx.sparks(p.x, p.y, p.z, 5);
+    if (fountain) for (let i = 0; i < 6; i++) {
+      const a = i / 6 * Math.PI * 2 + 0.3, c = Math.cos(a), s = Math.sin(a);
+      fx.jet(c * 1.4, 3, s * 1.4, c * 1.5, 1.1, s * 1.5);
+    }
+    if (fountain && tick % 5 === 0) { const a = Math.floor(Math.random() * 6) / 6 * Math.PI * 2 + 0.3; fx.ripple(Math.cos(a) * 2.45, Math.sin(a) * 2.45, WATER_Y, 0.55, 0.8); }
+    if (nightT > 0.6 && tick % 2 === 0) {
+      const a = Math.random() * 6.28, r = 6 + Math.random() * 24;
+      const x = player.position.x + Math.cos(a) * r, z = player.position.z + Math.sin(a) * r;
+      if (surfaceAt(x, z) === "grass") fx.firefly(x, 0.6 + Math.random() * 2, z);
+    }
+  }
+  updateDoves(dt);
+}
+
+/* colombe che volteggiano attorno alla Torre del Messaggero */
+const doves = [];
+function buildDoves() {
+  const home = DISTRICTS.find(d => d.id === "contact").pos;
+  const wing = s => { const k = new Kit().box(0.5, 0.05, 0.28, s * 0.27, 0, 0, "#ffffff"); return k.build(); };
+  for (let i = 0; i < 5; i++) {
+    const g = new THREE.Group(), l = wing(-1), r = wing(1);
+    g.add(new Kit().box(0.18, 0.18, 0.5, 0, 0, 0, "#ffffff").ball(0.12, 0, 0.1, 0.3, "#ffffff").box(0.05, 0.04, 0.1, 0, 0.09, 0.43, "#f2a93b").box(0.2, 0.03, 0.22, 0, 0.02, -0.33, "#e8ecf2").build(), l, r);
+    scene.add(g);
+    doves.push({ g, l, r, home, R: 3.4 + i * 0.7, h: 9.5 + (i * 1.7) % 4, w: (0.55 + i * 0.05) * (i % 2 ? 1 : -1), ph: i * 1.3 });
+  }
+}
+function updateDoves() {
+  const t = clock.elapsedTime;
+  for (const d of doves) {
+    const a = t * d.w + d.ph, flap = Math.sin(t * 11 + d.ph) * (Math.sin(t * 0.7 + d.ph) > -0.3 ? 0.75 : 0.1);
+    d.g.position.set(d.home[0] + Math.cos(a) * d.R, d.h + Math.sin(t * 0.9 + d.ph) * 0.8, d.home[1] + Math.sin(a) * d.R);
+    d.g.rotation.set(0, -a + (d.w > 0 ? 0 : Math.PI), 0);
+    d.l.rotation.z = -flap; d.r.rotation.z = flap;
+  }
 }
 
 /* =========================================================================
@@ -287,7 +531,8 @@ function buildCity() {
 const lampLights = [];
 let night = false, nightT = 0; // 0 = giorno, 1 = notte
 const SKY_DAY = new THREE.Color("#a9d6f5"), SKY_NIGHT = new THREE.Color("#0d1830");
-const SUN_DAY = new THREE.Color("#fff4d6"), SUN_NIGHT = new THREE.Color("#9db8ff");
+const SUN_DAY = new THREE.Color("#ffe9c2"), SUN_NIGHT = new THREE.Color("#8fabff");
+const HEMI_DAY = new THREE.Color("#dcecff"), HEMI_NIGHT = new THREE.Color("#7f96e0");
 const tmpColor = new THREE.Color();
 
 function applyDayNight(dt) {
@@ -296,10 +541,14 @@ function applyDayNight(dt) {
   tmpColor.copy(SKY_DAY).lerp(SKY_NIGHT, nightT);
   scene.background.copy(tmpColor);
   scene.fog.color.copy(tmpColor);
-  hemi.intensity = 1.7 - 1.35 * nightT;
-  sun.intensity = 2.1 - 1.8 * nightT;
+  hemi.intensity = 1.7 - 1.05 * nightT;
+  hemi.color.copy(HEMI_DAY).lerp(HEMI_NIGHT, nightT);
+  sun.intensity = 3 - 2.1 * nightT;
   sun.color.copy(SUN_DAY).lerp(SUN_NIGHT, nightT);
-  for (const l of lampLights) l.intensity = 60 * nightT;
+  for (const l of lampLights) l.intensity = 75 * nightT;
+  for (const c of colliders) if (c.flicker > 0) { c.flicker -= dt; if (Math.random() < 0.5) c.light.intensity *= 0.15; } // lampione urtato
+  for (const m of nightMats) m.mat.emissiveIntensity = m.day + (m.night - m.day) * nightT;
+  if (bloom) { bloom.strength = 0.12 + 0.5 * nightT; bloom.threshold = 1 - 0.25 * nightT; }
 }
 
 /* =========================================================================
@@ -308,6 +557,8 @@ function applyDayNight(dt) {
 const player = new THREE.Group();
 player.position.set(0, 0, 6);
 scene.add(player);
+const body = new THREE.Group(); // si schiaccia e si allunga negli impatti
+player.add(body);
 
 let mixer = null, actIdle = null, actMove = null, actJump = null;
 function loadAvatar() {
@@ -319,7 +570,7 @@ function loadAvatar() {
       m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });
       const box = new THREE.Box3().setFromObject(m);
       m.scale.setScalar(2.5 / (box.max.y - box.min.y)); // alto ~2.5 unità mondo
-      player.add(m);
+      body.add(m);
       mixer = new THREE.AnimationMixer(m);
       const clip = n => g.animations.find(c => c.name === n);
       actIdle = mixer.clipAction(clip("Idle"));
@@ -347,6 +598,9 @@ let inWater = false;
 function tryJump() {
   if (!grounded || bannerOpen || entering) return;
   grounded = false; vy = JUMP_V;
+  squashV = 2.2;
+  if (inWater) fx.drops(player.position.x, 0.8, player.position.z, 10, 0.6);
+  else fx.dust(player.position.x, 0, player.position.z, 0.45, DUST[surfaceAt(player.position.x, player.position.z)]);
   Sound.blip(500, 0.16, "triangle", 0.05);
   if (mixer && actJump) {
     (wasMoving ? actMove : actIdle).fadeOut(0.08);
@@ -491,29 +745,13 @@ function petCat() {
   }, i * 220);
 }
 
-/* Splash della fontana: schizzi d'acqua a fisica semplice, scala = vita residua */
-const splashes = [];
-const splashGeo = new THREE.SphereGeometry(0.1, 6, 5);
-const splashMat = new THREE.MeshStandardMaterial({ color: "#bfe6ff", roughness: 0.25 });
-function spawnDrops(x, z, count) {
-  for (let i = 0; i < count; i++) {
-    const m = new THREE.Mesh(splashGeo, splashMat);
-    m.position.set(x + (Math.random() - 0.5) * 0.6, 0.5, z + (Math.random() - 0.5) * 0.6);
-    const a = Math.random() * Math.PI * 2, r = 1.2 + Math.random() * 2.4;
-    splashes.push({ m, vx: Math.cos(a) * r, vy: 4 + Math.random() * 3.5, vz: Math.sin(a) * r, life: 0.9 });
-    scene.add(m);
-  }
-}
-function doSplash(x, z) { Sound.splash(); spawnDrops(x, z, 26); }
-function updateSplashes(dt) {
-  for (let i = splashes.length - 1; i >= 0; i--) {
-    const s = splashes[i];
-    s.vy -= 14 * dt;
-    s.m.position.x += s.vx * dt; s.m.position.y += s.vy * dt; s.m.position.z += s.vz * dt;
-    s.life -= dt;
-    s.m.scale.setScalar(Math.max(s.life, 0.01));
-    if (s.life <= 0 || s.m.position.y < 0) { scene.remove(s.m); splashes.splice(i, 1); }
-  }
+/* Tuffo nella fontana: colonna d'acqua, gocce e cerchi che si allargano */
+const WATER_Y = 0.82;
+function doSplash(x, z) {
+  Sound.splash();
+  fx.drops(x, WATER_Y, z, 60);
+  for (let i = 0; i < 3; i++) setTimeout(() => fx.ripple(x, z, WATER_Y + 0.02, 1.1 + i * 0.35, 1), i * 140);
+  trauma = Math.max(trauma, 0.5);
 }
 
 /* =========================================================================
@@ -602,9 +840,10 @@ $("#jump-btn-mobile").addEventListener("pointerdown", e => { e.stopPropagation()
    ========================================================================= */
 const clock = new THREE.Clock();
 const SPEED = 8;
-if (import.meta.env.DEV) window.__dbg = { player, camera, scene, colliders, resolveCollision, tryJump, doSplash, petCat, Sound, setYaw: v => { cameraYaw = v; }, get grounded() { return grounded; }, get inWater() { return inWater; }, get cat() { return cat; }, get splashCount() { return splashes.length; } }; // ispezione in sviluppo
+if (import.meta.env.DEV) window.__dbg = { player, camera, scene, colliders, resolveCollision, tryJump, doSplash, petCat, toys, fx, renderer, get trauma() { return trauma; }, get composer() { return !!composer; }, Sound, setYaw: v => { cameraYaw = v; }, get grounded() { return grounded; }, get inWater() { return inWater; }, get cat() { return cat; }, get particles() { return fx.soft.items.length + fx.glow.items.length; } }; // ispezione in sviluppo
 let facing = 0;
 let nearDoor = null;
+const ENTER = { it: "Entra", en: "Enter" };
 const prompt = $("#prompt"), promptText = $("#prompt-text"), enterBtnM = $("#enter-btn-mobile");
 const tmp = new THREE.Vector3();
 
@@ -613,6 +852,7 @@ const tmp = new THREE.Vector3();
    ignoreFountain: in volo (o già in acqua) il bordo fontana non respinge —
    è così che ci si tuffa dentro e se ne esce camminando. */
 function resolveCollision(pos, ignoreFountain = false) {
+  let hit = null; // ostacolo toccato (l'ultimo), per gli effetti d'impatto
   for (const c of colliders) {
     if (c.fountain && ignoreFountain) continue;
     if (c.r) { // cerchio: spingi fuori radialmente
@@ -621,6 +861,7 @@ function resolveCollision(pos, ignoreFountain = false) {
       if (dist < c.r) {
         const f = c.r / (dist || 1);
         pos.x = c.x + dx * f; pos.z = c.z + dz * f;
+        hit = c;
       }
     } else { // OBB: porta il punto nel sistema locale dell'edificio, push-out, ritorna in mondo
       const cos = Math.cos(c.rot || 0), sin = Math.sin(c.rot || 0);
@@ -632,14 +873,17 @@ function resolveCollision(pos, ignoreFountain = false) {
         else         lz = Math.sign(lz || 1) * c.hd;
         pos.x = c.x + lx * cos + lz * sin;
         pos.z = c.z - lx * sin + lz * cos;
+        hit = c;
       }
     }
   }
   // confine del mondo: cerchio dentro la foresta (si cammina tra le prime file)
   const rr = Math.hypot(pos.x, pos.z);
   if (rr > 54) { pos.x *= 54 / rr; pos.z *= 54 / rr; }
+  return hit;
 }
 
+const vel = { x: 0, z: 0 }; // velocità reale del cavaliere (x, z)
 let wasMoving = false, stepT = 0;
 function update(dt) {
   // direzione di movimento relativa alla camera
@@ -662,13 +906,32 @@ function update(dt) {
   // uscita dall'acqua camminando oltre il bordo (isteresi: vedi dichiarazione di inWater)
   if (inWater && Math.hypot(player.position.x, player.position.z) > 4.45) inWater = false;
 
+  const ox = player.position.x, oz = player.position.z;
+  bumpCool -= dt; hitGap += dt;
   if (moving) {
     move.normalize().multiplyScalar(SPEED * (inWater ? 0.55 : 1) * dt); // l'acqua rallenta
     const next = player.position.clone().add(move);
-    resolveCollision(next, !grounded || inWater);
+    const wantX = next.x, wantZ = next.z, step = move.length() || 1;
+    const hit = resolveCollision(next, !grounded || inWater);
+    if (hit) {
+      // urto frontale = la spinta dell'ostacolo si oppone alla corsa; di striscio si scivola
+      const back = -((next.x - wantX) * move.x + (next.z - wantZ) * move.z) / (step * step);
+      // un solo colpo per contatto; resta "carico" finché la spinta non è piena,
+      // perché ad alti fps il primo fotogramma sfiora appena l'ostacolo
+      if (hit !== lastHit || hitGap > 0.35) hitArmed = true;
+      if (hitArmed && back > 0.55 && bumpCool <= 0) { hitArmed = false; bump(hit, move.x / step, move.z / step); }
+      lastHit = hit; hitGap = 0;
+    }
     player.position.copy(next);
     facing = Math.atan2(move.x, move.z);
   }
+
+  if (recoil.lengthSq() > 0.01) { // rinculo dopo un urto
+    player.position.x += recoil.x * dt; player.position.z += recoil.y * dt;
+    resolveCollision(player.position, !grounded || inWater);
+    recoil.multiplyScalar(Math.exp(-dt * 14));
+  }
+  vel.x = (player.position.x - ox) / (dt || 1); vel.z = (player.position.z - oz) / (dt || 1);
 
   // passi: suono a cadenza regolare camminando a terra (in acqua: sciacquettio + gocce)
   if (moving && grounded) {
@@ -676,7 +939,9 @@ function update(dt) {
     if (stepT <= 0) {
       stepT = inWater ? 0.34 : 0.28;
       Sound.step(inWater);
-      if (inWater) spawnDrops(player.position.x, player.position.z, 3);
+      const { x, z } = player.position;
+      if (inWater) { fx.drops(x, WATER_Y, z, 5, 0.5); fx.ripple(x, z, WATER_Y, 0.9, 0.7); }
+      else fx.footstep(x, z, DUST[surfaceAt(x, z)]);
     }
   } else stepT = 0.09; // il primo passo parte appena ci si avvia
   // rotazione fluida verso la direzione
@@ -689,11 +954,17 @@ function update(dt) {
     vy -= GRAVITY * dt;
     player.position.y += vy * dt;
     if (player.position.y <= 0) {
+      const force = Math.min(1, -vy / 10);
       player.position.y = 0; vy = 0; grounded = true;
       // atterraggio: in fontana → SPLASH! 💦 (ed entra lo stato "in acqua"), altrimenti tonfo
       inWater = Math.hypot(player.position.x, player.position.z) < 4.2;
       if (inWater) doSplash(player.position.x, player.position.z);
-      else Sound.step();
+      else {
+        Sound.step(); Sound.thud(0.45);
+        fx.dust(player.position.x, 0, player.position.z, 0.9 * force, DUST[surfaceAt(player.position.x, player.position.z)]);
+        trauma = Math.max(trauma, 0.22 * force);
+      }
+      squashV = -4.2 * force;
       if (actJump) {
         actJump.fadeOut(0.12);
         (moving ? actMove : actIdle).reset().fadeIn(0.12).play();
@@ -701,9 +972,17 @@ function update(dt) {
     }
   }
 
-  // easter egg: gatto a spasso + schizzi della fontana
+  // molla di schiacciamento del cavaliere
+  squashV += (-squash * 260 - squashV * 17) * dt;
+  squash = Math.max(-0.3, Math.min(0.3, squash + squashV * dt));
+  body.scale.set(1 - squash * 0.6, 1 + squash, 1 - squash * 0.6);
+
   if (cat) updateCat(dt);
-  updateSplashes(dt);
+  updateToys(dt);
+  updateShakers(dt);
+  updateAmbient(dt);
+  shared.uTime.value = clock.elapsedTime;
+  shared.uPlayer.value.copy(player.position);
 
   // animazioni del cavaliere: dissolvenza idle ↔ corsa (in aria comanda il salto)
   if (mixer) {
@@ -723,6 +1002,14 @@ function update(dt) {
     player.position.z + Math.cos(cameraYaw) * Math.cos(cp) * CAM_DIST
   );
   camera.lookAt(player.position.x, 1.4, player.position.z);
+  updateSun(tmp.set(player.position.x, 0, player.position.z));
+  // scossone d'impatto: piccolo spostamento nel piano dell'inquadratura
+  trauma = Math.max(0, trauma - dt * 1.7);
+  if (trauma > 0 && !CALM) {
+    const k = trauma * trauma * VIEW_HALF * 0.045, t = clock.elapsedTime;
+    camera.translateX(Math.sin(t * 61) * k); camera.translateY(Math.sin(t * 73 + 1) * k);
+  }
+  camera.updateMatrixWorld();
 
   // porta più vicina
   nearDoor = null; let best = 5.2;
@@ -738,9 +1025,9 @@ function update(dt) {
     prompt.classList.add("show");
     if (isTouch) { enterBtnM.textContent = "🐾"; enterBtnM.classList.add("show"); }
   } else if (nearDoor && !bannerOpen) {
-    promptText.textContent = "Entra · " + L(CONTENT.sections[nearDoor.sectionId].title);
+    promptText.textContent = L(ENTER) + " · " + L(CONTENT.sections[nearDoor.sectionId].title);
     prompt.classList.add("show");
-    if (isTouch) { enterBtnM.textContent = "Entra"; enterBtnM.classList.add("show"); }
+    if (isTouch) { enterBtnM.textContent = L(ENTER); enterBtnM.classList.add("show"); }
   } else {
     prompt.classList.remove("show");
     enterBtnM.classList.remove("show");
@@ -756,11 +1043,13 @@ function update(dt) {
   }
 }
 
-function loop() {
+function loop(now = performance.now()) {
+  watchPerformance(now);
   const dt = Math.min(clock.getDelta(), 0.05);
   update(dt);
+  fx.update(dt, renderer.domElement.height / (2 * VIEW_HALF), nightT);
   applyDayNight(dt);
-  renderer.render(scene, camera);
+  if (composer) composer.render(dt); else renderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
 
@@ -776,10 +1065,11 @@ function tryEnter() {
   if (!nearDoor || bannerOpen || entering) return;
   entering = true;
   facing = Math.atan2(nearDoor.pos.x - player.position.x, nearDoor.pos.z - player.position.z);
+  const id = nearDoor.sectionId;
   Sound.open();
   fadeEl.classList.add("on");
   setTimeout(() => {
-    openBanner(nearDoor.sectionId);
+    openBanner(id);
     fadeEl.classList.remove("on");
     entering = false;
   }, 380);
@@ -903,6 +1193,7 @@ setLang(LANG);
 addEventListener("resize", () => {
   updateFrustum();
   renderer.setSize(innerWidth, innerHeight);
+  composer?.setSize(innerWidth, innerHeight);
 });
 
 // nascondi suggerimento dopo un po'
@@ -919,6 +1210,7 @@ Promise.all([
   buildCity();
   cat = buildCat();          // 🐈‍⬛ easter egg: il gatto entra in scena
   scene.add(cat.group);
+  buildDoves();
   setLang(LANG); // riallinea le etichette appena create alla lingua attiva
   $("#loader").classList.add("hidden");
   loop();

@@ -298,3 +298,18 @@ body.touch .enter-btn-mobile.show { display: block; }
   .controls-hint { display: none; }
   .enter-btn-mobile.show { display: block; }
 }
+
+/* vignettatura leggera sopra la scena 3D, sotto etichette e HUD */
+#app::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(ellipse at center, transparent 58%, #0b162255 100%);
+}
+
+/* telefoni stretti: la barra in alto deve starci tutta (prima EN restava fuori) */
+@media (max-width: 480px) {
+  .hud-top { padding: .6rem .6rem; }
+  .hud-brand { font-size: .72rem; gap: .3rem; }
+  .hud-brand > span:first-child { display: none; }
+  .hud-right { gap: .3rem; }
+  .lang-switch button { padding: .3rem .5rem; }
+}
