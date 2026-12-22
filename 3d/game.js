@@ -263,6 +263,9 @@ for (let k = 0; k < 7; k++) {
 }
 
 const doors = [];   // { sectionId, pos:Vector3, label:HTMLElement, labelWorld:Vector3 }
+const BODY_R = 0.35; // ingombro del cavaliere attorno agli ostacoli
+/* fontana, misurata dal GLB: vasca fino a `inner`, bordo in pietra fino a `outer` */
+const POOL = { inner: 2.58, outer: 3.68, top: 1.03 };
 const colliders = []; // { x, z, hw, hd, rot } oppure { x, z, r }
 const labelsRoot = $("#labels");
 
@@ -283,11 +286,16 @@ function updateVisitHud() {
 const smokers = [], fires = [], forges = [], shakers = [];
 let fountain = false;
 
+/* arredo rettangolare: collisione = forma vera + ingombro del cavaliere */
+function addBox({ x, z, hw, hd, rot, top }) {
+  colliders.push({ x, z, hw: hw + BODY_R, hd: hd + BODY_R, rot, top, kind: "prop" });
+}
+
 /* costruisce la città con i modelli Kenney (chiamata dopo il preload dei GLB) */
 function buildCity() {
   const paths = [], solids = [];
   DISTRICTS.forEach(b => {
-    const { group, w, d, h, doorX, solids: props, smoke, fire, forge } = buildDistrict(b.id);
+    const { group, w, d, h, doorX, solids: props, boxes, smoke, fire, forge } = buildDistrict(b.id);
     group.position.set(b.pos[0], 0, b.pos[1]);
     // ruota la facciata (locale +z) verso la piazza (origine)
     const rot = Math.atan2(-b.pos[0], -b.pos[1]);
@@ -304,6 +312,7 @@ function buildCity() {
       colliders.push({ x: p.x, z: p.z, r: r + 0.3, kind: "prop" });
       solids.push([p.x, p.z, r]);
     });
+    boxes.forEach(b => { const p = world(b.x, 0, b.z); addBox({ ...b, x: p.x, z: p.z, rot: rot + b.rot }); });
     smoke.forEach(p => smokers.push(world(...p)));
     fire.forEach(p => fires.push(world(...p)));
     forge.forEach(p => forges.push(world(...p)));
@@ -359,10 +368,10 @@ function buildCity() {
   // fontana + lampioni + panchine in piazza
   const plazaProps = buildPlaza();
   scene.add(plazaProps.group);
-  colliders.push({ x: 0, z: 0, r: 4.2, fountain: true, kind: "wall" }); // bordo fontana (scavalcabile col salto!)
+  colliders.push({ x: 0, z: 0, fountain: true, top: POOL.top, kind: "wall" }); // bordo: solido da fuori E da dentro, si scavalca saltando
   fountain = true;
   colliders.push({ x: 0, z: 0, r: 1.1, kind: "wall" });                 // zampillo centrale: solido anche dentro l'acqua
-  plazaProps.benches.forEach(([x, z]) => colliders.push({ x, z, r: 0.8, kind: "prop" }));
+  plazaProps.benches.forEach(addBox);
   plazaProps.lanterns.forEach(([x, z]) => {
     // le mesh dei lampioni sono figlie del gruppo piazza: si cerca la più vicina
     const obj = plazaProps.group.children.find(o => Math.hypot(o.position.x * plazaProps.group.scale.x - x, o.position.z * plazaProps.group.scale.x - z) < 0.1);
@@ -591,16 +600,15 @@ function loadAvatar() {
 /* ---- salto: piccola fisica verticale (gravità + velocità iniziale) ---- */
 const JUMP_V = 9.5, GRAVITY = 26;   // apice ≈ 1.7 unità, in aria ≈ 0.73 s
 let vy = 0, grounded = true;
-/* in acqua: ci si entra SOLO atterrando dentro la fontana (tuffo); lo stato ha
-   isteresi (si spegne oltre r=4.45) così il collider del bordo non "sfarfalla"
-   quando il push-out lascia il giocatore a un pelo dal raggio (bug float). */
+/* true solo dentro la vasca e sotto il pelo dell'acqua (calcolato in update) */
 let inWater = false;
+let jumping = false; // in volo per un salto (e non perché si è scesi da un bordo)
 function tryJump() {
   if (!grounded || bannerOpen || entering) return;
-  grounded = false; vy = JUMP_V;
+  grounded = false; jumping = true; vy = JUMP_V;
   squashV = 2.2;
-  if (inWater) fx.drops(player.position.x, 0.8, player.position.z, 10, 0.6);
-  else fx.dust(player.position.x, 0, player.position.z, 0.45, DUST[surfaceAt(player.position.x, player.position.z)]);
+  if (inWater) fx.drops(player.position.x, WATER_Y, player.position.z, 10, 0.6);
+  else fx.dust(player.position.x, player.position.y, player.position.z, 0.45, DUST[surfaceAt(player.position.x, player.position.z)]);
   Sound.blip(500, 0.16, "triangle", 0.05);
   if (mixer && actJump) {
     (wasMoving ? actMove : actIdle).fadeOut(0.08);
@@ -746,12 +754,12 @@ function petCat() {
 }
 
 /* Tuffo nella fontana: colonna d'acqua, gocce e cerchi che si allargano */
-const WATER_Y = 0.82;
-function doSplash(x, z) {
+const WATER_Y = 0.53; // superficie dell'acqua, misurata dal GLB
+function doSplash(x, z, k = 1) {
   Sound.splash();
-  fx.drops(x, WATER_Y, z, 60);
+  fx.drops(x, WATER_Y, z, Math.round(60 * k), 0.5 + 0.5 * k);
   for (let i = 0; i < 3; i++) setTimeout(() => fx.ripple(x, z, WATER_Y + 0.02, 1.1 + i * 0.35, 1), i * 140);
-  trauma = Math.max(trauma, 0.5);
+  trauma = Math.max(trauma, 0.5 * k);
 }
 
 /* =========================================================================
@@ -840,7 +848,7 @@ $("#jump-btn-mobile").addEventListener("pointerdown", e => { e.stopPropagation()
    ========================================================================= */
 const clock = new THREE.Clock();
 const SPEED = 8;
-if (import.meta.env.DEV) window.__dbg = { player, camera, scene, colliders, resolveCollision, tryJump, doSplash, petCat, toys, fx, renderer, get trauma() { return trauma; }, get composer() { return !!composer; }, Sound, setYaw: v => { cameraYaw = v; }, get grounded() { return grounded; }, get inWater() { return inWater; }, get cat() { return cat; }, get particles() { return fx.soft.items.length + fx.glow.items.length; } }; // ispezione in sviluppo
+if (import.meta.env.DEV) window.__dbg = { player, camera, scene, colliders, resolveCollision, tryJump, doSplash, petCat, toys, fx, renderer, get trauma() { return trauma; }, get composer() { return !!composer; }, Sound, setYaw: v => { cameraYaw = v; }, get grounded() { return grounded; }, floorAt, get inWater() { return inWater; }, get cat() { return cat; }, get particles() { return fx.soft.items.length + fx.glow.items.length; } }; // ispezione in sviluppo
 let facing = 0;
 let nearDoor = null;
 const ENTER = { it: "Entra", en: "Enter" };
@@ -849,12 +857,21 @@ const tmp = new THREE.Vector3();
 
 /* Collisioni precise: cerchi (alberi, fontana, lampioni) e OBB
    (rettangoli ORIENTATI: gli edifici sono ruotati verso la piazza).
-   ignoreFountain: in volo (o già in acqua) il bordo fontana non respinge —
-   è così che ci si tuffa dentro e se ne esce camminando. */
-function resolveCollision(pos, ignoreFountain = false) {
+   feetY = quota dei piedi: gli ostacoli con un'altezza (`top`: bordo della
+   fontana, panchine) non respingono chi ci è sopra. */
+function resolveCollision(pos, feetY = 0) {
   let hit = null; // ostacolo toccato (l'ultimo), per gli effetti d'impatto
   for (const c of colliders) {
-    if (c.fountain && ignoreFountain) continue;
+    if (c.top && feetY >= c.top - STEP) continue;
+    if (c.fountain) { // anello: respinge verso il lato più vicino, fuori o dentro la vasca
+      const d = Math.hypot(pos.x, pos.z) || 0.01, out = POOL.outer + BODY_R, inn = POOL.inner - BODY_R;
+      if (d < out && d > inn) {
+        const f = (d > (out + inn) / 2 ? out : inn) / d;
+        pos.x *= f; pos.z *= f;
+        hit = c;
+      }
+      continue;
+    }
     if (c.r) { // cerchio: spingi fuori radialmente
       const dx = pos.x - c.x, dz = pos.z - c.z;
       const dist = Math.hypot(dx, dz);
@@ -883,6 +900,35 @@ function resolveCollision(pos, ignoreFountain = false) {
   return hit;
 }
 
+/* quota del piano d'appoggio sotto un punto, per chi ha i piedi a feetY */
+const STEP = 0.05, LEDGE = 0.1; // tolleranza in altezza e sporgenza dal bordo
+function floorAt(x, z, feetY) {
+  let y = 0;
+  for (const c of colliders) {
+    if (!c.top || c.top <= y || feetY < c.top - STEP) continue;
+    if (c.fountain) {
+      const d = Math.hypot(x, z);
+      if (d > POOL.inner - LEDGE && d < POOL.outer + LEDGE) y = c.top;
+    } else {
+      const cos = Math.cos(c.rot), sin = Math.sin(c.rot), dx = x - c.x, dz = z - c.z, m = BODY_R - LEDGE;
+      if (Math.abs(dx * cos - dz * sin) < c.hw - m && Math.abs(dx * sin + dz * cos) < c.hd - m) y = c.top;
+    }
+  }
+  return y;
+}
+
+/* collisioni del cavaliere: in volo la spinta è graduale, così chi scende da un
+   bordo scivola accanto invece di fare uno scatto. Supera sempre la velocità di
+   corsa, quindi non si passa attraverso */
+function resolvePlayer(pos, dt) {
+  const wx = pos.x, wz = pos.z, hit = resolveCollision(pos, player.position.y);
+  if (hit && !grounded) {
+    const dx = pos.x - wx, dz = pos.z - wz, d = Math.hypot(dx, dz), max = SPEED * 1.3 * dt;
+    if (d > max) { pos.x = wx + dx / d * max; pos.z = wz + dz / d * max; }
+  }
+  return hit;
+}
+
 const vel = { x: 0, z: 0 }; // velocità reale del cavaliere (x, z)
 let wasMoving = false, stepT = 0;
 function update(dt) {
@@ -903,32 +949,29 @@ function update(dt) {
     .addScaledVector(fwd, iz).addScaledVector(right, ix);
   const moving = move.lengthSq() > 0.001;
 
-  // uscita dall'acqua camminando oltre il bordo (isteresi: vedi dichiarazione di inWater)
-  if (inWater && Math.hypot(player.position.x, player.position.z) > 4.45) inWater = false;
-
   const ox = player.position.x, oz = player.position.z;
   bumpCool -= dt; hitGap += dt;
   if (moving) {
     move.normalize().multiplyScalar(SPEED * (inWater ? 0.55 : 1) * dt); // l'acqua rallenta
     const next = player.position.clone().add(move);
     const wantX = next.x, wantZ = next.z, step = move.length() || 1;
-    const hit = resolveCollision(next, !grounded || inWater);
+    const hit = resolvePlayer(next, dt);
     if (hit) {
       // urto frontale = la spinta dell'ostacolo si oppone alla corsa; di striscio si scivola
       const back = -((next.x - wantX) * move.x + (next.z - wantZ) * move.z) / (step * step);
       // un solo colpo per contatto; resta "carico" finché la spinta non è piena,
       // perché ad alti fps il primo fotogramma sfiora appena l'ostacolo
       if (hit !== lastHit || hitGap > 0.35) hitArmed = true;
-      if (hitArmed && back > 0.55 && bumpCool <= 0) { hitArmed = false; bump(hit, move.x / step, move.z / step); }
+      if (hitArmed && grounded && back > 0.55 && bumpCool <= 0) { hitArmed = false; bump(hit, move.x / step, move.z / step); }
       lastHit = hit; hitGap = 0;
     }
     player.position.copy(next);
     facing = Math.atan2(move.x, move.z);
-  }
+  } else if (!grounded) resolvePlayer(player.position, dt);
 
   if (recoil.lengthSq() > 0.01) { // rinculo dopo un urto
     player.position.x += recoil.x * dt; player.position.z += recoil.y * dt;
-    resolveCollision(player.position, !grounded || inWater);
+    resolvePlayer(player.position, dt);
     recoil.multiplyScalar(Math.exp(-dt * 14));
   }
   vel.x = (player.position.x - ox) / (dt || 1); vel.z = (player.position.z - oz) / (dt || 1);
@@ -939,9 +982,9 @@ function update(dt) {
     if (stepT <= 0) {
       stepT = inWater ? 0.34 : 0.28;
       Sound.step(inWater);
-      const { x, z } = player.position;
+      const { x, y, z } = player.position;
       if (inWater) { fx.drops(x, WATER_Y, z, 5, 0.5); fx.ripple(x, z, WATER_Y, 0.9, 0.7); }
-      else fx.footstep(x, z, DUST[surfaceAt(x, z)]);
+      else fx.footstep(x, y, z, DUST[surfaceAt(x, z)]);
     }
   } else stepT = 0.09; // il primo passo parte appena ci si avvia
   // rotazione fluida verso la direzione
@@ -949,28 +992,32 @@ function update(dt) {
   while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
   player.rotation.y += d * Math.min(1, dt * 12);
 
-  // salto: gravità, quota e atterraggio
+  // salto: gravità, quota e atterraggio (a terra, sul fondo della vasca o su un bordo)
+  const pp = player.position, floor = floorAt(pp.x, pp.z, pp.y);
+  if (grounded && floor < pp.y - 0.02) { grounded = false; jumping = false; vy = 0; } // sceso da un bordo
   if (!grounded) {
     vy -= GRAVITY * dt;
     player.position.y += vy * dt;
-    if (player.position.y <= 0) {
+    if (vy <= 0 && player.position.y <= floor) {
       const force = Math.min(1, -vy / 10);
-      player.position.y = 0; vy = 0; grounded = true;
-      // atterraggio: in fontana → SPLASH! 💦 (ed entra lo stato "in acqua"), altrimenti tonfo
-      inWater = Math.hypot(player.position.x, player.position.z) < 4.2;
-      if (inWater) doSplash(player.position.x, player.position.z);
-      else {
+      player.position.y = floor; vy = 0; grounded = true;
+      if (!inWater) { // in acqua il tuffo c'è già stato, toccando la superficie
         Sound.step(); Sound.thud(0.45);
-        fx.dust(player.position.x, 0, player.position.z, 0.9 * force, DUST[surfaceAt(player.position.x, player.position.z)]);
+        fx.dust(player.position.x, floor, player.position.z, 0.9 * force, DUST[surfaceAt(player.position.x, player.position.z)]);
         trauma = Math.max(trauma, 0.22 * force);
       }
       squashV = -4.2 * force;
-      if (actJump) {
+      if (actJump && jumping) {
         actJump.fadeOut(0.12);
         (moving ? actMove : actIdle).reset().fadeIn(0.12).play();
       }
+      jumping = false;
     }
   }
+  // in acqua = dentro la vasca E sotto la superficie: lo splash parte quando i piedi la toccano
+  const wet = pp.y < WATER_Y && Math.hypot(pp.x, pp.z) < POOL.inner;
+  if (wet && !inWater) doSplash(pp.x, pp.z, Math.min(1, 0.35 - vy / 14));
+  inWater = wet;
 
   // molla di schiacciamento del cavaliere
   squashV += (-squash * 260 - squashV * 17) * dt;
@@ -986,7 +1033,7 @@ function update(dt) {
 
   // animazioni del cavaliere: dissolvenza idle ↔ corsa (in aria comanda il salto)
   if (mixer) {
-    if (grounded && moving !== wasMoving && actIdle && actMove) {
+    if (!jumping && moving !== wasMoving && actIdle && actMove) {
       const from = moving ? actIdle : actMove, to = moving ? actMove : actIdle;
       from.fadeOut(0.18); to.reset().fadeIn(0.18).play();
     }

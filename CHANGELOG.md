@@ -3,6 +3,18 @@
 > Voci più recenti in cima. In `CLAUDE.md` § 8 c'è l'indice, una riga per voce. Ogni voce descrive
 > il progetto com'era in quella data: per lo stato di oggi vale `CLAUDE.md`.
 
+### 2026-12-22 (collisioni di fontana, panchine e arredi) ⛲
+Richiesta utente: fontana bloccata in entrata ma attraversabile in uscita, splash anche stando sul
+bordo, estremità delle panchine attraversabili. Pubblicato su `master` lo stesso giorno.
+- **Fontana**: il bordo era un cerchio ignorato in volo e in acqua. Ora è un anello solido da fuori e
+  da dentro, con altezza vera: si entra e si esce saltando, e ci si può stare in piedi sopra.
+- **Acqua**: `inWater` valeva fino a 4,2 unità dal centro, bordo compreso. Ora solo dentro la vasca
+  (2,58) e sotto la superficie; lo splash parte quando i piedi toccano l'acqua, più forte se si cade
+  da più in alto. `WATER_Y` corretto da 0,82 a 0,53: i cerchi galleggiavano sopra l'acqua.
+- **Panchine**: rettangoli al posto dei cerchi, ci si può saltare sopra. Stesso rimedio per
+  bancarelle, tavolata, carro e orto, che avevano lo stesso difetto.
+- Verificato: 8 prove sulla fontana, 5 panchine lungo tutta la forma, 7 porte, build, zero errori.
+
 ### 2026-12-22 (restyling grafico e impatti) 🎨💥
 Richiesta utente: oggetti 3D e palazzi più belli, impatti migliori, grafica in generale. Pubblicato su `master` lo stesso giorno.
 - **Luci**: tolte le righe scure su tutte le superfici (auto-ombreggiatura: mancava `normalBias`); ombre

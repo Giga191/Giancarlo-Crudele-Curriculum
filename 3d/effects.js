@@ -91,8 +91,8 @@ export function createEffects(scene) {
         x: x + c * 0.3, y: y + 0.12, z: z + s * 0.3, vx: c * rnd(1.5, 4) * k, vy: rnd(0.3, 1.3) * k, vz: s * rnd(1.5, 4) * k,
         drag: 4, life: rnd(0.45, 0.85), size: rnd(0.5, 0.95) * (0.6 + k * 0.5), grow: 1.2, color, a: 0.8 }));
     },
-    footstep(x, z, color) {
-      for (let i = 0; i < 3; i++) soft.spawn({ x: x + rnd(-0.2, 0.2), y: 0.1, z: z + rnd(-0.2, 0.2), vx: rnd(-0.5, 0.5), vy: rnd(0.4, 0.9), vz: rnd(-0.5, 0.5),
+    footstep(x, y, z, color) {
+      for (let i = 0; i < 3; i++) soft.spawn({ x: x + rnd(-0.2, 0.2), y: y + 0.1, z: z + rnd(-0.2, 0.2), vx: rnd(-0.5, 0.5), vy: rnd(0.4, 0.9), vz: rnd(-0.5, 0.5),
         drag: 3, life: rnd(0.3, 0.5), size: rnd(0.2, 0.38), grow: 1, color, a: 0.5 });
     },
     leaves(x, y, z, n = 16) {

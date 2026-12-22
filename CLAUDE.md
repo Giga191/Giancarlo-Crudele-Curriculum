@@ -10,7 +10,7 @@ del progetto e dell'utente è l'**italiano**.
 4. scrivi all'utente «CLAUDE.md aggiornato».
 
 ## 0. Ultima domanda aperta
-**Nessuna domanda in sospeso** (2026-12-22). Il restyling grafico è stato pubblicato. Da provare su un
+**Nessuna domanda in sospeso** (2026-12-22). Restyling grafico e collisioni corrette sono online. Da provare su un
 telefono reale: finora solo in emulazione.
 Idea facoltativa per il futuro: dominio personalizzato, dal pannello di Render.
 
@@ -49,7 +49,8 @@ del CV si apre come uno stendardo. Bilingue IT/EN.
 - `3d/game.js`: scena, luci, post-elaborazione, avatar, camera, collisioni, impatti, porte,
   stendardo, audio, giorno/notte, gatto, colombe e zucche. `3d/game.css`: HUD e stendardo.
 - `3d/buildings.js`: i 7 edifici (tetti di tegole, arredi), piazza, alberi e foresta. Ogni edificio
-  dichiara `solids` (ostacoli), `smoke`, `fire` e `doorX`: se aggiungi un arredo, aggiungi il suo ostacolo.
+  dichiara `solids` (ostacoli tondi), `boxes` (rettangolari, con altezza se ci si può salire), `smoke`,
+  `fire` e `doorX`: se aggiungi un arredo, aggiungi il suo ostacolo.
 - `3d/kit.js`: oggetti costruiti con primitive (botti, casse, insegne…), fusi in una sola mesh.
 - `3d/nature.js`: prato, selciato, erba, fiori, cespugli, sassi, vento. `3d/effects.js`: particelle.
 - `index.html` in radice è solo il redirect a `/3d/`.
@@ -82,6 +83,8 @@ Nessuno pianificato. Possibili ritocchi se l'utente li chiede: velocità, zoom, 
 Dopo una modifica: build pulita, screenshot della parte toccata, zero errori in console.
 
 ### Trappole note
+- Fontana: misure in `POOL` e `WATER_Y` (`game.js`), prese dal GLB. Il bordo è solido da entrambi i
+  lati e si scavalca saltando; `inWater` vale solo dentro la vasca e sotto il pelo dell'acqua.
 - Qualità: su touch niente post-elaborazione e meno erba; su desktop, se gli fps scendono, si spegne
   da sola. `?q=low` la spegne subito, `?q=high` blocca il calo automatico (utile per gli screenshot).
 - `GTAOPass` di three 0.160 non gestisce la camera ortografica: le due correzioni sono in `game.js`
@@ -103,6 +106,7 @@ Giancarlo Crudele, programmatore e sistemista, laureando in Ingegneria Informati
 diplomato ITS Apulia Digital Maker. I dati del CV sono in `js/content.js`.
 
 ## 8. Changelog (una riga per voce, la più recente in cima; dettagli in `CHANGELOG.md`)
+- 2026-12-22: collisioni di fontana, panchine e arredi rifatte sulle forme vere, pubblicato.
 - 2026-12-22: restyling grafico (luci, tetti, selciato, arredi, natura) e impatti, pubblicato.
 - 2026-12-22: CLAUDE.md riorganizzato per i nuovi modelli; dettagli spostati in `CHANGELOG.md`.
 - 2026-11-06: CV di novembre 2026 (nuovo PDF, Euronet, Sistemi & Reti), pubblicato.

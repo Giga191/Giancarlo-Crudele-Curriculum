@@ -224,8 +224,13 @@ function towerBase(k, h = 0.3) {
 
 /* =========================================================================
    I 7 EDIFICI — ognuno restituisce in CELLE Kenney (game.js scala di K):
-   { group, w, d, h, doorX, solids: [[x, z, r]], smoke/fire/forge: [[x, y, z]] }
+   { group, w, d, h, doorX, solids: [[x, z, r]], smoke/fire/forge: [[x, y, z]],
+     boxes: [[x, z, semi-x, semi-z, rotY, altezza]] } — boxes per gli arredi allungati;
+   con l'altezza ci si può saltare sopra, senza sono invalicabili
    ========================================================================= */
+/* panchina Kenney, misurata dal GLB (celle): semi-lati e altezza del sedile */
+const BENCH = [0.13, 0.47], BENCH_TOP = 0.23;
+
 const BUILDERS = {
 
   /* 🏠 Casa del villaggio — Chi sono: cottage fiorito con orto e legnaia */
@@ -258,7 +263,8 @@ const BUILDERS = {
     }
     g.add(k.build());
     return { group: g, w: 3, d: 3, h: 3.9, smoke: [[-0.88, 3.65, -0.7]],
-      solids: [[1.05, 1.75, 0.18], [-1.3, 1.8, 0.2], [-0.8, 1.8, 0.2], [1.8, -0.5, 0.36], [-2.15, -0.5, 0.6], [-2.15, 0.5, 0.6]] };
+      solids: [[1.05, 1.75, 0.18], [1.8, -0.5, 0.36]],
+      boxes: [[-1.05, 1.8, ...BENCH, Math.PI / 2, BENCH_TOP], [-2.15, 0, 0.5, 0.98, 0]] };
   },
 
   /* 🏰 Castello della Gilda — Esperienza: saracinesca, torce, stendardi, corte */
@@ -382,7 +388,8 @@ const BUILDERS = {
     P(g, "town/stall-bench", 1.85, 1.15, 0);                 // banco da lavoro
     g.add(k.build());
     return { group: g, w: 3, d: 3, h: 3.4, smoke: [[0.95, 3.2, -0.35], [1.05, 1.05, 1.95]], forge: [[-0.9, 0.42, 2.2]],
-      solids: [[1.05, 1.95, 0.46], [-0.95, 2.2, 0.24], [-1.55, 1.85, 0.2], [-1.85, 0.4, 0.36], [2.15, -0.4, 0.42], [2.15, 0.25, 0.42], [1.85, 1.15, 0.36]] };
+      solids: [[1.05, 1.95, 0.46], [-0.95, 2.2, 0.24], [-1.55, 1.85, 0.2], [-1.85, 0.4, 0.36]],
+      boxes: [[2.15, -0.1, 0.32, 0.67, 0.25], [1.85, 1.15, ...BENCH, 0, BENCH_TOP]] };
   },
 
   /* 🚩 Mercato dei Mercanti — Lingue: bancarelle colme, festoni, anfore */
@@ -412,7 +419,8 @@ const BUILDERS = {
     k.barrel(-1.85, 0.5, 1.1).barrel(-1.85, 0.12, 1);
     g.add(k.build());
     return { group: g, w: 3, d: 2, h: 2.8,
-      solids: [[-1.6, 1.75, 0.5], [1.6, 1.75, 0.5], [-0.95, 2.45, 0.1], [0.95, 2.45, 0.1], [-2.33, 1.74, 0.24], [2.35, 1.75, 0.22], [2.02, 0.45, 0.28], [-1.85, 0.5, 0.2], [-1.85, 0.12, 0.2]] };
+      boxes: [[-1.6, 1.75, 0.5, 0.5, 0], [1.6, 1.75, 0.5, 0.5, 0]],
+      solids: [[-0.95, 2.45, 0.1], [0.95, 2.45, 0.1], [-2.33, 1.74, 0.24], [2.35, 1.75, 0.22], [2.02, 0.45, 0.28], [-1.85, 0.5, 0.2], [-1.85, 0.12, 0.2]] };
   },
 
   /* 🍺 Taverna — Hobby: abbaini, insegna col boccale, botti e tavolate */
@@ -441,7 +449,8 @@ const BUILDERS = {
     k.barrel(-2.6, 0.55, 0.7, 0.46).ivy(-2.03, -0.8, 1.7, "z", 9);
     g.add(k.build());
     return { group: g, w: 4, d: 3, h: 4.6, doorX: -0.5, smoke: [[1.58, 3.65, -0.8]],
-      solids: [[-1.25, 1.75, 0.18], [1.1, 2.25, 0.45], [1.6, 2.25, 0.45], [2.3, 0.75, 0.24], [2.32, 0.32, 0.24], [2.3, -0.1, 0.24], [-2.6, 0.6, 0.5]] };
+      solids: [[-1.25, 1.75, 0.18], [2.3, 0.75, 0.24], [2.32, 0.32, 0.24], [2.3, -0.1, 0.24]],
+      boxes: [[1.35, 2.25, 0.48, 0.48, 0], [-2.6, 0.6, 0.5, 0.5, 0]] };
   },
 
   /* 🕊️ Torre del Messaggero — Contatti: loggia dei piccioni e cassetta postale */
@@ -474,7 +483,8 @@ export function buildDistrict(id) {
   b.group.scale.setScalar(K);
   const k = list => (list || []).map(p => p.map(v => v * K));
   return { group: b.group, w: b.w * K, d: b.d * K, h: b.h * K, doorX: (b.doorX || 0) * K,
-           solids: k(b.solids), smoke: k(b.smoke), fire: k(b.fire), forge: k(b.forge) };
+           solids: k(b.solids), boxes: (b.boxes || []).map(([x, z, hw, hd, rot, top]) => ({ x: x * K, z: z * K, hw: hw * K, hd: hd * K, rot, top: top && top * K })),
+           smoke: k(b.smoke), fire: k(b.fire), forge: k(b.forge) };
 }
 
 /* albero Kenney (variante alternata), con una tinta propria */
@@ -589,7 +599,7 @@ export function buildPlaza() {
   const B = 7 / K, benches = [];
   for (const a of [2.35, 4.15, 5.95]) {
     P(g, "town/stall-bench", Math.cos(a) * B, Math.sin(a) * B, -a);
-    benches.push([Math.cos(a) * 7, Math.sin(a) * 7]);
+    benches.push({ x: Math.cos(a) * 7, z: Math.sin(a) * 7, hw: BENCH[0] * K, hd: BENCH[1] * K, rot: -a, top: BENCH_TOP * K });
   }
   g.scale.setScalar(K);
   return { group: g, lanterns, benches };
